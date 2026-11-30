@@ -1,1 +1,311 @@
+//=================================================
+// ESP32 WebServer + UART (6 IR Sensors from FPGA)
+// Serves full HTML dashboard (real-time) + /status API
+//=================================================
+#include <WiFi.h>
+#include <WebServer.h>
 
+#define RXD2 16   // ESP32 UART2 RX pin (connect FPGA TX)
+#define TXD2 17   // ESP32 UART2 TX pin (not used)
+
+// ====== Put your WiFi credentials here ======
+const char* ssid     = "ACTFIBERNET";
+const char* password = "act12345";
+// ============================================
+
+WebServer server(80);
+
+byte lastData = 0xFF;
+uint8_t slotStates[6] = {0,0,0,0,0,0}; // 0 = FREE, 1 = OCCUPIED
+bool prebooked[6] = {false,false,false,false,false,false};
+String prebookBy[6];
+
+String esp32IP = "Connecting...";
+
+// =========== Full styled HTML (fixed JS + IP display) ===========
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Car Parking</title>
+  <style>
+    body, html {
+      margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      background: linear-gradient(to right, rgba(15, 32, 39, 0.7), rgba(32, 58, 67, 0.7), rgba(44, 83, 100, 0.7)),
+                  url('https://images.unsplash.com/photo-1570129477492-45c003edd2be?auto=format&fit=crop&w=1600&q=80') no-repeat center center fixed;
+      background-size: cover; color: #fff;
+    }
+    .splash { position: fixed; top:0; left:0; right:0; bottom:0; background:#000; color:#fff;
+              display:flex; justify-content:center; align-items:center; font-size:3.5rem; z-index:9999;
+              animation: fadeOut 1s ease 2.5s forwards; }
+    @keyframes fadeOut { to { opacity:0; visibility:hidden; } }
+    .splash span { display:inline-block; animation: typing 3s steps(30,end), blink 0.75s step-end infinite;
+                   white-space:nowrap; overflow:hidden; border-right:3px solid white; }
+    @keyframes typing { from { width:0 } to { width:100% } }
+    @keyframes blink { 50% { border-color:transparent } }
+    header { background-color: rgba(0,0,0,0.6); padding:0.8rem 1.5rem; display:flex; align-items:center; justify-content:space-between; box-shadow:0 4px 6px rgba(0,0,0,0.3); }
+    header img { height:60px; }
+    .header-title { font-size:2rem; font-weight:bold; text-align:center; flex:1; color:white; }
+    .container { max-width:1000px; margin:2rem auto; padding:2rem; background: rgba(255,255,255,0.05); border-radius:1rem; box-shadow:0 8px 20px rgba(0,0,0,0.5); }
+    .availability { display:flex; justify-content:center; margin:2rem 0; }
+    .availability button { background:#1abc9c; color:#fff; border:none; padding:1.5rem 2rem; font-size:1.2rem; border-radius:14px; cursor:pointer; transition: background 0.3s; width:60%; position:relative; }
+    .availability button:hover { background:#16a085; }
+    .amount-label { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); font-size:1rem; color:#f1c40f; font-weight:bold; }
+    .slots { display:flex; flex-wrap:wrap; gap:1rem; margin-top:1rem; }
+    .slot { flex:1 0 220px; background: rgba(255,255,255,0.1); padding:1rem; border-radius:12px; box-shadow:0 4px 8px rgba(0,0,0,0.4); font-size:1.05rem; }
+    .slot.available { border-left:6px solid #2ecc71; }
+    .slot.occupied { border-left:6px solid #e74c3c; }
+    .slot button { margin-top:10px; background:#3498db; border:none; padding:0.6rem 1.2rem; font-size:1rem; color:white; border-radius:6px; cursor:pointer; }
+    #prebookSection { margin-top:2.5rem; padding:1.5rem; background: rgba(255,255,255,0.08); border-radius:12px; }
+    input { padding:0.7rem; border-radius:6px; border:none; margin:0.7rem 0; width:100%; font-size:1rem; }
+    button#prebookBtn { background:#9b59b6; color:white; border:none; padding:0.8rem 1.8rem; border-radius:6px; font-size:1rem; margin-top:1rem; cursor:pointer; }
+    #ipDisplay { text-align:center; margin-top:1rem; font-size:1.2rem; color:#f39c12; }
+  </style>
+</head>
+<body>
+  <div class="splash" id="splash"><span>Welcome to Our Car Parking</span></div>
+
+  <header>
+    <img src="https://upload.wikimedia.org/wikipedia/commons/4/47/React.svg" alt="College Logo" />
+    <div class="header-title">Smart Car Parking System</div>
+    <img src="https://upload.wikimedia.org/wikipedia/commons/a/a7/React-icon.svg" alt="Office Logo" />
+  </header>
+
+  <div class="container">
+    <div id="ipDisplay">IP: <span id="espIP">Connecting...</span></div>
+    <div class="availability">
+      <button onclick="showSlots()">
+        Normal Slots (<span id="commonCount">6</span> available)
+        <div class="amount-label">₹1/min</div>
+      </button>
+    </div>
+
+    <div id="slotSection" style="display:none;">
+      <h3>Normal Parking Slots</h3>
+      <div class="slots" id="slotContainer"></div>
+
+      <div id="prebookSection">
+        <h4>Prebook Slot</h4>
+        <input type="text" id="userName" placeholder="Your Name" />
+        <input type="text" id="mobileNumber" placeholder="Mobile Number" />
+        <button id="prebookBtn" onclick="prebookSlot()">Prebook</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const rate = 1;
+    const slots = Array(6).fill().map((_, i) => ({ id: i + 1, occupied: false }));
+
+    setTimeout(() => document.getElementById("splash").style.display = "none", 3000);
+
+    function renderCounts() {
+      document.getElementById("commonCount").textContent =
+        slots.filter(s => !s.occupied).length;
+    }
+
+    function showSlots() {
+      document.getElementById("slotSection").style.display = "block";
+      const container = document.getElementById("slotContainer");
+      container.innerHTML = "";
+
+      slots.forEach((slot, i) => {
+        const div = document.createElement("div");
+        div.className = "slot " + (slot.occupied ? "occupied" : "available");
+
+        let timeInfo = "Available";
+        if (slot.occupied && slot.startTime) {
+          const start = new Date(slot.startTime);
+          const now = new Date();
+          const mins = Math.ceil((now - start)/60000);
+          const cost = mins * rate;
+          timeInfo = `Occupied since: ${start.toLocaleTimeString()}<br>⏱ ${mins} min(s)<br>💰 ₹${cost}`;
+        }
+
+        div.innerHTML = `
+          <h4>Slot ${slot.id}</h4>
+          <p>${timeInfo}</p>
+          <button onclick="toggleSlot(${i})">${slot.occupied ? "Unpark" : "Park"}</button>
+        `;
+        container.appendChild(div);
+      });
+    }
+
+    function toggleSlot(index) {
+      const slot = slots[index];
+      if (!slot.occupied) {
+        slot.occupied = true;
+        slot.startTime = new Date();
+      } else {
+        const endTime = new Date();
+        const mins = Math.ceil((endTime - new Date(slot.startTime))/60000);
+        const total = mins * rate;
+        alert(`Slot ${slot.id} released. Total Time: ${mins} min(s). Amount: ₹${total}`);
+        slot.occupied = false;
+        delete slot.startTime;
+      }
+      renderCounts();
+      showSlots();
+    }
+
+    function prebookSlot() {
+      const name = document.getElementById("userName").value;
+      const mobile = document.getElementById("mobileNumber").value;
+      if (!name || !mobile) {
+        alert("Please enter your name and mobile number.");
+        return;
+      }
+      const available = slots.find(s => !s.occupied);
+      if (!available) {
+        alert("No available slots.");
+        return;
+      }
+      available.occupied = true;
+      available.startTime = new Date();
+      alert(`Slot ${available.id} pre-booked for ${name}.`);
+      renderCounts();
+      showSlots();
+    }
+
+    // Update slots every second
+    setInterval(() => {
+      const slotSection = document.getElementById("slotSection");
+      if (slotSection.style.display !== "none") {
+        showSlots();
+      }
+    }, 1000);
+
+    // Update IP
+    setInterval(() => {
+      fetch('/status')
+      .then(response => response.json())
+      .then(data => {
+        if (data.ip) document.getElementById('espIP').textContent = data.ip;
+      });
+    }, 1000);
+
+    renderCounts();
+  </script>
+</body>
+</html>
+)rawliteral";
+// =====================================================
+
+// ---------- Server handlers ----------
+void handleRoot() {
+  server.send_P(200, "text/html", index_html);
+}
+
+void handleStatus() {
+  String json = "{ \"slots\": [";
+  for (int i = 0; i < 6; ++i) {
+    json += String(slotStates[i]);
+    if (i < 5) json += ",";
+  }
+  json += "], \"prebook\": [";
+  for (int i = 0; i < 6; ++i) {
+    json += String(prebooked[i] ? 1 : 0);
+    if (i < 5) json += ",";
+  }
+  json += "], \"ip\": \"" + esp32IP + "\" }";
+  server.send(200, "application/json", json);
+}
+
+void handlePrebook() {
+  if (!server.hasArg("name") || !server.hasArg("mobile")) {
+    server.send(400, "application/json", "{ \"success\": false, \"message\": \"Missing name or mobile\" }");
+    return;
+  }
+  String name = server.arg("name");
+  String mobile = server.arg("mobile");
+
+  int assigned = -1;
+  for (int i = 0; i < 6; ++i) {
+    if (slotStates[i] == 0 && !prebooked[i]) { // free and not already prebooked
+      assigned = i;
+      prebooked[i] = true;
+      slotStates[i] = 1; // reserve (occupied logically)
+      prebookBy[i] = name + ":" + mobile;
+      break;
+    }
+  }
+  if (assigned >= 0) {
+    String resp = "{ \"success\": true, \"slot\": " + String(assigned + 1) + " }";
+    server.send(200, "application/json", resp);
+  } else {
+    server.send(200, "application/json", "{ \"success\": false, \"message\": \"No available slots\" }");
+  }
+}
+
+void handleRelease() {
+  if (!server.hasArg("slot")) {
+    server.send(400, "application/json", "{ \"success\": false, \"message\": \"Missing slot\" }");
+    return;
+  }
+  int s = server.arg("slot").toInt();
+  if (s < 1 || s > 6) {
+    server.send(400, "application/json", "{ \"success\": false, \"message\": \"Invalid slot\" }");
+    return;
+  }
+  int idx = s - 1;
+  if (prebooked[idx]) {
+    prebooked[idx] = false;
+    slotStates[idx] = 0;
+    prebookBy[idx] = "";
+    server.send(200, "application/json", "{ \"success\": true }");
+  } else {
+    server.send(200, "application/json", "{ \"success\": false, \"message\": \"Slot not reserved\" }");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi ");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  esp32IP = WiFi.localIP().toString();
+  Serial.println("\nConnected! IP: " + esp32IP);
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/prebook", handlePrebook);
+  server.on("/release", handleRelease);
+  server.begin();
+  Serial.println("HTTP server started.");
+}
+
+void loop() {
+  server.handleClient();
+
+  // Read UART (FPGA -> ESP32) and update slotStates
+  if (Serial2.available()) {
+    byte data = Serial2.read();
+    if (data != lastData) {
+      Serial.print("Raw Data: ");
+      Serial.println(data, BIN);
+
+      for (int i = 0; i < 6; ++i) {
+        bool sensorState = (data >> i) & 0x01;
+        if (!prebooked[i]) {
+          slotStates[i] = sensorState ? 0 : 1; // ON -> FREE, OFF -> OCCUPIED
+        } else {
+          slotStates[i] = 1;
+        }
+        Serial.print("Slot ");
+        Serial.print(i + 1);
+        Serial.print(": ");
+        Serial.println(slotStates[i] ? "OCCUPIED" : "FREE");
+      }
+      Serial.println("---------------------");
+      lastData = data;
+    }
+  }
+}
